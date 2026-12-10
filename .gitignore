@@ -1,0 +1,32 @@
+# Local file paths (machine-specific)
+**/SetupLocations.R
+
+# R / RStudio session files
+.Rhistory
+.RData
+.Rapp.history
+.Rproj.user/
+.Ruserdata
+.httr-oauth
+*.Rproj
+
+# Knitted output and caches
+*.html
+*_files/
+*_cache/
+.Rmd_cache/
+
+# Data and results (patient-level data should never be committed)
+*.RData
+*.rda
+*.rds
+*.xlsx
+*.xls
+*.csv
+*.tsv
+Results/
+Data/
+
+# OS files
+.DS_Store
+Thumbs.db
