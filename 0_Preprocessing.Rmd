@@ -1,0 +1,416 @@
+---
+title: "0_Preprocessing"
+author: "Floor van der Zalm"
+date: "2026-11-12"
+output: html_document
+---
+
+### Goal script:Preprocessing AE database and Explore Plasma proteomics data 
+- this script also plots baseline tables (Table 1 and supplementary table 1)
+- and the figures needed for Supplementary Figure 1B-D
+- and gathers information used in Supplementary Figure 1A
+
+### Initial setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "Preprocessing")
+```
+
+```{r load_settings}
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r import_scripts}
+source(Functions_Preprocessing_loc)
+``` 
+
+```{r import_libraries}
+library(OlinkAnalyze)
+library(tidyr)
+library(dplyr)
+library(Hmisc)
+library(readxl)
+# imputation
+library(mice)
+library(rlang)
+# data wrangling
+library(magrittr)
+# plotting 
+library(corrplot)
+# version reporting 
+library(utils)
+```
+
+
+### Import Datasets
+The CEA subset of athero express patients is selected. Some initial cleanup 
+was performed using; "Research/Code/GeneralScripts/AEDB_v20241224_cleanup.R". 
+This was mainly to improve labeling of columns and make a pre-selection, for 
+CEA patients for this study and data type.
+```{r import, echo=FALSE}
+assign('AE.CEA_unprocessed', get(load(AE.CEA_loc)))                             # AE.CEA - athero express database
+Explore_unprocessed <- read_NPX(Olink.Explore_loc)                              # Olink explore panels
+assign("Target96_preprocessed", get(load(Olink.Target_loc))$all_panels_merged)  # Olink Target96 panels - CVD2 and CVD3 were bridged and preprocessing steps were performed previously 
+
+Exclude_Explore.proteins <- scan(Exclude_Explore.proteins_loc, character(), quote = "")
+Assay_matched_explore <- as.data.frame(read_xlsx(Assay_matched_Explore_loc))    # corrects CVD23 assay names to the ones used in Explore
+
+rm(AE.CEA, AEO12_bridged_wide, AE.CEA_loc, Olink.Explore_loc, Olink.Target_loc, Exclude_Explore.proteins_loc)
+```
+
+# process data EA.CEA patients 
+The results are stored under Data.clean - which will later be used for imputation 
+In info we find the percentages of missingness in targets and the strategy used
+to handle these data. 
+```{r AE.CEA_process, echo=FALSE}
+Clinical.Data_Clean <- list()
+percentage_missingness_targets <- matrix(NA, 
+         nrow = 2, 
+         ncol = length(targets),
+         dimnames = list(c("AE.CEA", "Explore"), targets))
+
+controlFind <- function(x) !grepl("control", x)
+numbersOnly <- function(x) !grepl("\\D", x)
+
+Explore_unprocessed <- Explore_unprocessed %>% 
+  dplyr::rename("STUDY_NUMBER" = SampleID) %>%
+  mutate(STUDY_NUMBER = as.character(STUDY_NUMBER))
+
+Explore_patients <- Explore_unprocessed %>% 
+  filter(controlFind(Assay)) %>%                                 # Removes control assays
+  filter(numbersOnly(STUDY_NUMBER)) %>%                          # Removes neg/pos controls
+  pull(STUDY_NUMBER) %>%
+  unique()
+
+AE.CEA_processed <- AE.CEA_unprocessed %>%
+  rename(!!!setNames(unname(targets), names(targets))) %>%
+  mutate(
+    !!names(targets)[2] := as.numeric(haven::zap_labels(!!sym(names(targets)[2])))
+  ) %>%
+  select(all_of(includedPatientData))
+
+# label(AE.CEA_processed$eventMACE) <- "MACE within 3 years after CEA"
+
+if ("hsCRP_plasma" %in% riskfactors){
+  AE.CEA_processed <- AE.CEA_processed %>%
+     mutate(hsCRP_plasma = as.numeric(haven::zap_labels(hsCRP_plasma)))
+}
+
+AE.CEA_olink.explore <- AE.CEA_processed %>% 
+  filter(STUDY_NUMBER %in% Explore_patients) 
+
+print(paste0(length(intersect(Explore_patients, AE.CEA_unprocessed$STUDY_NUMBER)), 
+             " patients were CEA patients were included"))
+```
+
+
+```{r}
+# handle missingness in targets 
+get_percentage_missingness <- function(df, vars) {
+  missingness <- df %>%
+    select(all_of(vars)) %>%
+    summarise(across(everything(), ~ mean(is.na(.)) * 100)) %>%
+    as.numeric()
+  
+  return(missingness)
+}
+percentage_missingness_targets["AE.CEA", ] <- get_percentage_missingness(AE.CEA_processed, names(targets))
+percentage_missingness_targets["Explore", ] <- get_percentage_missingness(AE.CEA_olink.explore, names(targets))
+print(percentage_missingness_targets)  
+
+if (strategy_missingness_targets == "exclude"){
+  AE.CEA_olink.explore <- AE.CEA_olink.explore %>% 
+    filter(if_all(any_of(names(targets)), ~ !is.na(.))) 
+  print(paste("filtering for availibility of targeted data, there are", dim(AE.CEA_Olink)[1], "available"))
+  
+  AE.CEA_processed <- AE.CEA_processed %>% 
+    filter(if_all(any_of(names(targets)), ~ !is.na(.))) 
+  print(paste("filtering for availibility of targeted data, there are", dim(AE.CEA_Olink)[1], "available"))
+  
+} else if (strategy_missingness_targets != "impute"){
+  stop("strategy given to hadle missingness is invalid, enter either impute or exclude")
+}
+
+# store cleaned up datasets 
+Clinical.Data_Clean$AE.CEA <- AE.CEA_processed
+Clinical.Data_Clean$Explore <- AE.CEA_olink.explore
+Clinical.Data_Clean$Info$strategy_missingness_targets <- strategy_missingness_targets
+Clinical.Data_Clean$Info$percentageMissingness <- percentage_missingness_targets
+
+saveRDS(Clinical.Data_Clean, paste0(Preprocessed_data_loc, "/Clinical.Data_Clean.RData"))
+
+rm(AE.CEA_unprocessed, Explore_patients, AE.CEA_olink.explore, AE.CEA_processed, get_percentage_missingness, percentage_missingness_targets)
+```
+
+
+### Preprocess explore protein data 
+``` {r process_explore, echo = TRUE, message = TRUE}
+Data_Analyze <- list()
+
+# unique assays
+cat("N_proteins before filtering:", length(unique(Explore_unprocessed$OlinkID)), "\n")
+
+### prepossessing of explore Olink measurements - apply exclusion criteria 
+data.olink.explore.long <- Explore_unprocessed %>%   
+  filter(STUDY_NUMBER %in% unique(as.character(Clinical.Data_Clean$Explore$STUDY_NUMBER))) %T>% # only CEA patients with full informed consent
+  {cat("N_patients after exclusions:", length(unique(.$STUDY_NUMBER)), "\n")} %>%
+  filter(controlFind(Assay)) %>%                                                # Removes control assays
+  filter(numbersOnly(STUDY_NUMBER)) %T>%                                        # Removes neg/pos controls
+  {cat("N_proteins before filtering:", length(unique(.$OlinkID)), "\n") } 
+
+# plot LOD frequencies 
+missing_freq <- data.olink.explore.long %>% 
+  group_by(OlinkID, MissingFreq) %>% 
+  filter(row_number() == 1) %>% 
+  pull(MissingFreq)
+
+p <- make_LOD_freq_histogram(missing_freq = missing_freq, 
+                        LOD_percentage = int(missing_threshold_olink*100))
+
+
+data.olink.explore.long <- data.olink.explore.long %>%
+  filter(!Assay %in% Exclude_Explore.proteins) %T>%                             # Removes proteins listed in text file - due to contractual obligations
+  {cat("N_proteins to after exclusion due to contractual reasons:", length(unique(.$OlinkID)), "\n")} %>%
+  filter(QC_Warning == "PASS") %T>%                                             # Removes excluded assays
+  {cat("N_proteins to pass QC:", length(unique(.$OlinkID)), "\n")} %>%
+  filter(MissingFreq < missing_threshold_olink) %T>% 
+  {cat("N_proteins after LOD filtering:", length(unique(.$OlinkID)), "\n")}    # Keeps only rows with <25% missing freq
+  
+  
+# filter assays with over threshold warnings (assay_warn_threshold_olink.exp = 0.1 (10%))
+warned_assays <- data.olink.explore.long %>%
+  group_by(OlinkID) %>%
+  summarise(
+    n_warn = sum(Assay_Warning == "WARN", na.rm = TRUE),
+    prop_warn = n_warn / n_distinct(STUDY_NUMBER)
+  ) %>%
+  filter(prop_warn > assay_warn_threshold_olink.exp) %>%
+  pull(OlinkID)
+
+data.olink.explore.long <- data.olink.explore.long %>% 
+  filter(!OlinkID %in% warned_assays) %T>%
+  {cat("N_proteins after filtering based in Assay warnings:", length(unique(.$OlinkID)), "\n")}     # Keeps only rows with <25% missing freq
+
+# make heatmap proteins of proteins measured more then once 
+multiple_measurements <- data.olink.explore.long %>% 
+  group_by(Assay) %>% 
+  dplyr::summarize(N_measurements = n_distinct(Panel)) %>% 
+  dplyr::filter(N_measurements != 1) %>% 
+  dplyr::pull(Assay)
+
+make_heatmap_double_measurements(data.olink.explore.long, 
+                                 multiple_measurements)
+
+data.olink.explore.long <- data.olink.explore.long %>% 
+  dplyr::filter(!((Assay %in% multiple_measurements) & (Panel != panel_multiple_measurements))) %T>%   # filter out proteins measured more then once - select from cardiometabolic panel
+  {cat("N_proteins to after exclusion of repeated measurements:", length(unique(.$OlinkID)), "\n")}
+
+  
+rm(panel_multiple_measurements, multiple_measurements, missing_freq, Exclude_Explore.proteins, assay_warn_threshold_olink.exp)
+```
+
+2944 protein measurements were included (without controls)
+- 4 proteins were excluded due to contractual reasons. 
+- 42 proteins were excluded due to QC_warnings 
+- 568 proteins were excluded because they did not meet the LOD threshold of 25%
+- another 21 proteins measurements were excluded to exclude double protein measurements 
+- Finally 11 proteins were excluded because more then 10% of the measurements of a proteins had an assay_warning (assay_warn_threshold_olink.exp);  
+AZU1, PI3, RETN, PRTN3, CDSN, LPO, CST5, TACSTD2, AMY1A_AMY1B_AMY1C, COL24A1, GLIPR1
+
+After applying all exclusion criteria in total; 2298 unique proteins were measured. 
+
+
+# Impute charateristics of patients in Explore data 
+Uses the impute function, and stores the results in list "Data_Analyze"
+This list is used to store all datasets used in subsequent analyses. 
+```{r impute}
+print(paste("Imputation threshold was set at:", imputation_threshold))
+
+# Create Analyse list; this list is used to store data used for further analyses
+Data_Analyze <- list()
+
+# We choose either to exclude patients with missing targets (MACE time and event), or exclude them from further analysis
+if (strategy_missingness_targets == "exclude") {
+  variables_impute <- setdiff(riskfactors, names(targets))
+} else if (strategy_missingness_targets == "impute") {
+  variables_impute <- riskfactors
+}
+
+cat("impute clinical data from patients with explore measured")
+Data_Analyze$Explore <- impute(Clinical.Data_Clean$Explore, 
+                               variables_impute,
+                               imputation_threshold,
+                               imputation_seed)
+
+# also impute full AE dataset - only select proteins also included in AE.CEA_olink.explore.imp (irrispite of missingness percentage)
+cat("impute clinical data from the CEA patients")
+var_included <- colnames(Data_Analyze$Explore)                                  # makes sure they line up with the CEA measurements
+Data_Analyze$AE.CEA <- impute(Clinical.Data_Clean$AE.CEA[ ,var_included],
+                              variables_impute,
+                              1,
+                              imputation_seed)
+
+saveRDS(Data_Analyze, paste0(Preprocessed_data_loc, "/Data_Analyze.RData"))
+
+rm(variables_impute, var_included, imputation_seed)
+```
+
+### Make baseline tables and decide selection of risk factors 
+```{r make_baseline}
+create_baseline_datasets <- c("AE.CEA", "Explore")
+
+# create list to store results 
+Baseline_tables <- list()
+
+for (dataset in create_baseline_datasets) {
+  Data_input <- Data_Analyze[[dataset]] %>% 
+    mutate(!!sym(names(targets)[2]) := as.factor(.data[[names(targets)[2]]]))
+  Baseline_tables[[dataset]] <- make_baseline_table(
+    Data_input,
+    baseline_charateristics,
+    names(targets)[2],
+    caption = "",
+    abbreviations = abbreviations,
+    add_estimate = add_estimate
+  )
+}
+
+saveRDS(Baseline_tables, file = paste0(BaselineTables_loc, "/BaselineTables_listed.RData"))
+
+rm(create_baseline_datasets, baseline_charateristics, baseline_stratify, abbreviations, add_estimate, Data_input)
+``` 
+
+
+### Establishing riskfactors used for multivariable analysis
+We are want to reduce the risk of multicollinearity in our analysis, therefor we
+check the correlation. This will help up make this selection. 
+```{r correlation_riskfactors}
+considered_factors <- c("Age", "Sex", "SmokingStatus", "Hypertension1", "Diabetes", "creat", 
+                        "GFR_MDRD", "HDL_final", "TC_final", "hb", "ht", "CAD_history", "PAOD")
+
+correlation <- Data_Analyze$Explore %>% 
+  dplyr::select(any_of(considered_factors)) %>%
+  dplyr::select(where(is.numeric)) %>% 
+  cor() %>% 
+  signif(digits = 3)
+colnames(correlation) <- c("Age", "Creatinine", "eGFR", "HDL", "Total \n Cholesterol", "Hemoglobin", "Hematocrit")
+rownames(correlation) <- c("Age", "Creatinine", "eGFR", "HDL", "Total \n Cholesterol", "Hemoglobin", "Hematocrit")
+
+corrplot(correlation,
+         method = "shade",
+         pch.col = "black",
+         tl.col = "black",
+         order = "hclust",
+         cl.pos = "n",
+         addCoef.col = "lightgrey",
+         bg = "grey")
+```
+To reduce multicollinearity within analyses we select risk factors with a correlation > 0.70 
+In this light we choose to exclude: hematocrit & creatinine
+
+Making our final selection: 
+- "Age", "Sex", "SmokingStatus", "Hypertension1", "Diabetes", "eGFR", 
+  "HDL_final", "TC_final", "hb", "CAD_history", "PAOD"
+
+### Merge clinical and protein measurement dataframes
+```{r merge_clincal_and_protien_data}
+# converge to wide format
+Data_Analyze$Explore <- data.olink.explore.long %>% 
+  select(STUDY_NUMBER, NPX, OlinkID, Assay, UniProt) %>% 
+  pivot_wider(names_from = c(OlinkID, UniProt, Assay), values_from = NPX) %>%
+  mutate(STUDY_NUMBER = as.character(STUDY_NUMBER)) %>% 
+  inner_join(
+    Data_Analyze$Explore %>% 
+      mutate(STUDY_NUMBER = as.character(STUDY_NUMBER)),
+    by = "STUDY_NUMBER"
+  ) 
+
+saveRDS(Data_Analyze, paste0(Preprocessed_data_loc, "/Data_Analyze.RData"))
+
+rm(data.olink.explore.long)
+```
+
+
+### Preprocess target96 proteomic data  
+```{r process_target96}
+# correct protein names to match with the Explore Assay names 
+clean_assay <- function(x) {
+  x %>%
+    as.character() %>%
+    gsub("\r\n", "", .) %>%      # remove carriage returns and newlines
+    gsub("\u00A0", " ", .) %>%
+    trimws()
+}
+
+# match the assay names with Olink Explore assay names
+Assay_matched_explore_clean <- Assay_matched_explore %>%
+  mutate(
+    Assay = clean_assay(Assay), 
+    Assay_Explore = clean_assay(Assay_Explore) 
+  )
+
+corrected_protein_names <- data.frame(protein = grep("^OID", colnames(Target96_preprocessed), value = TRUE)) %>%
+  separate(protein, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+  mutate(Assay = clean_assay(Assay)) %>%
+  left_join(Assay_matched_explore_clean, by = "Assay") %>%
+  mutate(
+    Assay   = coalesce(Assay_Explore, Assay)
+  ) %>% 
+  unite("corrected_protein", OlinkID,UniProt,Assay) %>% 
+  pull(corrected_protein)
+
+colnames(Target96_preprocessed)[grep("^OID", colnames(Target96_preprocessed))] <- corrected_protein_names
+```
+
+We split the dataset into a CVD23 and CM datasets. 
+```{r split_the_datasets}
+CM <- Target96_preprocessed %>% 
+  select(STUDY_NUMBER, where(~ any(is.na(.)))) %>%
+  tidyr::drop_na()
+
+Data_Analyze$CM_overlap <- CM %>% 
+  filter(STUDY_NUMBER %in% Data_Analyze$Explore$STUDY_NUMBER) %>% 
+  inner_join(
+    Data_Analyze$AE.CEA %>% 
+      mutate(STUDY_NUMBER = as.character(STUDY_NUMBER)),
+    by = "STUDY_NUMBER"
+  ) 
+
+Data_Analyze$CM_disjoint <- CM %>% 
+  filter(!STUDY_NUMBER %in% Data_Analyze$Explore$STUDY_NUMBER) %>% 
+  inner_join(
+    Data_Analyze$AE.CEA %>% 
+      mutate(STUDY_NUMBER = as.character(STUDY_NUMBER)),
+    by = "STUDY_NUMBER"
+  ) 
+  
+CVD23 <- Target96_preprocessed %>% 
+  select(STUDY_NUMBER, !colnames(CM))
+ 
+Data_Analyze$CVD23_overlap <- CVD23 %>% 
+  filter(STUDY_NUMBER %in% Data_Analyze$Explore$STUDY_NUMBER) %>% 
+  inner_join(
+    Data_Analyze$AE.CEA %>% 
+      mutate(STUDY_NUMBER = as.character(STUDY_NUMBER)),
+    by = "STUDY_NUMBER"
+  ) 
+
+Data_Analyze$CVD23_disjoint <- CVD23 %>% 
+  filter(!STUDY_NUMBER %in% Data_Analyze$Explore$STUDY_NUMBER) %>% 
+  inner_join(
+    Data_Analyze$AE.CEA %>% 
+      mutate(STUDY_NUMBER = as.character(STUDY_NUMBER)),
+    by = "STUDY_NUMBER"
+  ) 
+  
+saveRDS(Data_Analyze, paste0(Preprocessed_data_loc, "/Data_Analyze.RData"))
+ 
+rm(CM, CVD23, corrected_protein_names, clean_assay, Assay_matched_explore_clean, Assay_matched_explore)
+```
+
+```{r}
+sessionInfo()
+```

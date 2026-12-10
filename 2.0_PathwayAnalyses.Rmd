@@ -1,0 +1,112 @@
+---
+title: "2.0_PathwayAnalyses"
+author: "Floor van der Zalm"
+date: "2026-12-08"
+output: html_document
+---
+
+### Introduction
+This script performs pathway (gene set) enrichment analysis on the results of the Cox regression analyses from the previous step. The proteins/genes are ranked by their univariable (or multivariable) Cox model results, and this ranked list is used as input for either GSEA (using MSigDB gene sets) or gseGO (Gene Ontology: Biological Process), depending on the setting in `SettingsAnalysis.R`.
+
+**Workflow:**
+
+1. Load the project settings and helper functions
+2. Import the Cox regression results (`Cox_results_explore.RData`)
+3. Build the ranked gene list from the chosen source (`univariable` or `multivariable`)
+4. Run the pathway analysis with `execute_pathway_analysis()`
+5. Inspect the significant pathways, core enrichment genes, and the dot- and treeplots
+
+**Input:** `Results/StatisticalAnalyses/Cox_results_explore.RData`
+**Output:** a list of enrichment results (`gse`, `simplified.gse`) and plots (`dotplot.gse`, `treeplot.gse`)
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "PathwayAnalysis")
+```
+
+```{r load_settings}
+getwd()
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r import_scripts}
+source(Functions_PathwayAnalysis_loc)
+``` 
+### Import libraries 
+```{r import_libraries}
+library(tidyr)
+library(dplyr)
+library(rlang)
+library(stringr)
+library(readxl)
+library(pheatmap)
+```
+
+### Import results of the cox regression analyses 
+```{r load_data}
+cox_results <- readRDS(file = paste0(Results_loc, "StatisticalAnalyses/Cox_results_explore.RData"))
+```
+
+### Setup for creating the gene list 
+```{r} 
+if (source_gene_list == "univariable"){
+  select_cols <- rlang::expr(dplyr::everything())
+} else if (source_gene_list == "multivariable") {
+  select_cols <- rlang::expr(c(protein, test, dplyr::ends_with(model_gene_list)))
+  analysis.stratified <- NA
+  warning("because the multivariable analysis wasn't executed in a sex-stratified context \n 
+          the GSEA analysis cannot be executed based on their results. \n 
+          Keep it like this, or turn stratified multivariable testing or use univariable results for making the gene list")
+}
+``` 
+
+
+```{r}
+## One of these two methods can be used: GSEA or gseGO 
+# gseGO is setup to create plots and "simplify" the results.
+if (GSEA_technique == "GSEA"){
+  assays_in_dataset <- msig_df$gene_symbol
+} else if (GSEA_technique == "gseGO"){
+  semData <- import_semData(org.Hs.eg.db, ontology = "BP")
+  assays_in_dataset <- semData@keys
+} else {
+  warning("You filled in an option for GSEA_technique which is not accommodated \n 
+          by this code. Please fill in either gseGO or GSEA.")
+}
+
+# Pathway analysis for the full dataset - perform analysis and store the results in analyse 
+test_results <- cox_results %>%
+  dplyr::rename("protein" =  measurement) %>%
+  dplyr::select("protein", ends_with("univariable model")) 
+test_results$test <- "cox regression"
+
+# I have a script set up that executes these pathway analyses 
+# this script is sourced from the functions folder
+results_pathway <- execute_pathway_analysis(
+    test_results, 
+    non.standard.protein.names, 
+    assays_in_dataset, 
+    GSEA_technique, 
+    core_enrichment_similarity = F
+  )
+```
+# Show the results of this analysis
+```{r}
+# Print the dataframe of significant pathways 
+results_pathway[["simplified.gse"]]
+
+# Get the core enrichment numbers 
+sort(table(unlist(str_split(results_pathway[["gse"]]$core_enrichment, "/"))), decreasing = TRUE)
+
+# I combine the a dot and treeplot style figure - several other plots 
+results_pathway[["dotplot.gse"]]
+results_pathway[["treeplot.gse"]]
+```
+
+```{r}
+sessionInfo()
+```

@@ -1,0 +1,219 @@
+---
+title: "4.0_PredictionAnalyses"
+author: "Floor van der Zalm"
+date: "2026-12-10"
+output: html_document
+---
+
+### Introduction
+This script evaluates how well the circulating proteins predict MACE, compared with the clinical risk factors alone. First, time-dependent ROC curves (`timeROC`) are calculated at 3 years for the univariably significant proteins, either as a single protein, a protein combined with the risk factors, or the risk factors alone. Next, machine-learning models (XGBoost, Random Forest and AdaBoost) are trained and evaluated with 5-fold cross-validation on several sets of input variables. Where proteins are included, `glmnet` is used for feature selection, over a range of alpha values (`alphas`), and the risk factors are excluded from this selection step. Performance is reported as the mean AUC with its SD and 95% CI.
+
+**Workflow:**
+
+1. Load the project settings and helper functions (`SetupLocations.R`, `TargetsAndRiskfactors.R`, `SettingsAnalysis.R`, `Functions_PredictionAnalyses_loc`)
+2. Import the preprocessed data (`Data_Analyze.RData`)
+3. Select the univariably significant proteins from the Cox results and calculate the timeROC AUC per protein with `perform_timeROC_analysis()`
+4. Plot the top n proteins (AUC of protein + risk factors) with their 95% CI, using `plot_timeROC()`
+5. Prepare the data for prediction modelling (binary coding of categorical variables) and define the five sets of input variables:
+   - All proteins + risk factors
+   - Univariable significant proteins + risk factors
+   - Risk factors
+   - All proteins (no risk factors)
+   - Univariable significant proteins (no risk factors)
+6. Run `Predict()` for each variable set and each alpha, and store the mean AUC, SD and 95% CI per model
+7. Plot the prediction results per variable set, and the ROC curves of the best performing model and alpha
+
+**Input:** `Data_Analyze.RData` (in `Preprocessed_data_loc`) and the Cox regression results (`cox_results`)
+**Output:** `timeROC_results`, `timeROC_CI_plot`, `results_prediction`, `results_prediction_df`, `roc_plot`, and the ROC plots per variable set (`plots`)
+
+### Initial setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "PredictionAnalyses")
+```
+
+```{r load_settings}
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r import_scripts}
+source(Functions_PredictionAnalyses_loc)
+``` 
+
+### Import libraries 
+```{r import_libraries}
+library(tidyr)
+library(dplyr)
+library(rlang)
+# timeROC analysis
+library(timeROC)
+library(survival)
+library(pROC)
+library(splitTools)
+library(ggplot2) 
+# plot 
+library(patchwork)
+```
+
+### Import data
+```{r load_data}
+Data_Analyze <- readRDS(file = paste0(Preprocessed_data_loc, "/Data_Analyze.RData"))
+cox_results <- readRDS(file=paste0(Results_loc,"StatisticalAnalyses/Cox_results_explore.RData"))
+```
+
+### timeROC
+Resulting output:
+ - plot with top n protein timeROC AUC mean and 95% CI interval at time point indicated
+ - results dataframe with timeROC calculates AUC for each univariately significant proteins
+
+Approach insprired by https://datascienceplus.com/time-dependent-roc-for-survival-prediction-models-in-r/?
+
+calculate timeROC - for risk, risk + protein and only single proteins
+```{r timeROC_analysis}
+data <- Data_Analyze[[dataset_timeROC]]
+input <- cox_results
+
+measurements_analyse <- input %>% 
+  filter(!!sym(filter_col) < filter_below) %>% 
+  pull(measurement) 
+
+timeROC_results <- perform_timeROC_analysis(
+  data = Data_Analyze[[dataset_timeROC]], 
+  measurements = measurements_analyse, 
+  targets = targets, 
+  riskfactors = riskfactors_in_analysis,
+  time_points = c(2.99)  
+)
+
+# also determines the order of plotting
+measurements_plot <- c("riskfactors", timeROC_results %>% 
+  slice_max(`protein + risk: AUC`, n = n_top) %>%
+  arrange(desc(`protein + risk: AUC`)) %>%
+  rownames_to_column() %>%
+  pull(rowname))
+
+timeROC_CI_plot <- plot_timeROC(timeROC_results, 
+                                measurements_plot, 
+                                n_top = 30, 
+                                non.standard.protein.names)
+timeROC_CI_plot
+```
+ 
+
+
+```{r prediction_modelling_setup}
+input <- Data_Analyze[[dataset_prediction]]
+
+# prep categorical variables by making them binary or using a dummy 
+input$Sex <- ifelse(input$Sex =="Male", 1, 0)
+input$Hypertension1 <- ifelse(input$Hypertension1 == "yes", 1, 0)
+input$Diabetes <- ifelse(input$Diabetes == "yes", 1, 0)
+input$CAD_history <- ifelse(input$CAD_history == "yes", 1, 0)
+input$PAOD <- ifelse(input$PAOD == "yes", 1, 0)
+input$SmokerStatus1 <- ifelse(input$SmokerStatus == "Current", 1, 0)
+
+# predict for:
+y_variable <- names(targets)[2]
+
+# setup x_variables 
+all_proteins <- grep("^OID", colnames(input), value = TRUE)
+
+x_variables <- list(
+  "All proteins + risk factors" = c(all_proteins, riskfactors_in_prediction), 
+  "Univariable significant proteins + risk factors" = c("uni_proteins", riskfactors_in_prediction), 
+  "Risk factors" = c(riskfactors_in_prediction),
+  "All proteins (no risk factors)" = c(all_proteins), 
+  "Univariable proteins (no risk factors)" = c("uni_proteins")
+)
+``` 
+
+
+# Execute prediction analyses 
+```{r execute_prediction_analyses, message=FALSE}
+### setup structure to store prediction results
+results_prediction <- list()
+roc_plot <- list()
+
+for (analysis in names(x_variables)){
+  results_prediction[[analysis]] <- list()
+  
+  for (alpha in alphas) {
+    cat("\nAnalysis", analysis, "Running with alpha:", alpha, "\n")
+    employ_glmnet <- ifelse(length(setdiff(x_variables[[analysis]], riskfactors_in_prediction)) == 0, FALSE, TRUE)
+     
+    # Run the model with the current alpha value
+    auc_values <- Predict(
+      input, 
+      x_variables[[analysis]], 
+      y_variable, 
+      n_fold = 5, 
+      employ_glmnet = employ_glmnet, 
+      alpha = alpha,
+      features_to_exclude_from_glm = riskfactors_in_prediction
+    )
+    
+    # Extract the statistics for each model
+    stats_XGB <- auc_values$XGB
+    stats_RF <- auc_values$RF
+    stats_Ada <- auc_values$Ada
+    
+    # Extract the ROC for each model and fold inprepatation of plotting
+    roc_plot[["XGBoost"]][[as.character(alpha)]][[analysis]] <- auc_values$ROCs_XGB
+    roc_plot[["Adaboost"]][[as.character(alpha)]][[analysis]] <- auc_values$ROCs_Ada
+    roc_plot[["Random Forest"]][[as.character(alpha)]][[analysis]]<- auc_values$ROCs_RF
+    
+    # Add the results to the list
+    results_prediction[[analysis]][[as.character(alpha)]] <- data.frame(
+      Alpha = alpha,
+      Model = c("XGBoost", "Random Forest", "Adaboost"),
+      Mean_AUC = c(stats_XGB["mean"], stats_RF["mean"], stats_Ada["mean"]),
+      SD = c(stats_XGB["sd"], stats_RF["sd"], stats_Ada["sd"]),
+      Lower_CI = c(stats_XGB["lower_ci"], stats_RF["lower_ci"], stats_Ada["lower_ci"]),
+      Upper_CI = c(stats_XGB["upper_ci"], stats_RF["upper_ci"], stats_Ada["upper_ci"])
+    )
+  }
+}
+
+rm(i, stats_XGB, stats_RF, stats_Ada, alpha, analysis, auc_values)
+```
+
+
+```{r make roc plots}
+# setup structure to store the plots 
+plots <- list()
+results_prediction_df <- list()
+
+for (analysis in names(x_variables)){
+  results_prediction_df[[analysis]] <- do.call(rbind, results_prediction[[analysis]])
+  p <- plot_prediction_results(results_prediction_df[[analysis]], analysis)
+  print(p)
+  
+  # obtain the top result per analysis for ROC plotting 
+  top_model <- results_prediction_df[[analysis]] %>%
+    as.data.frame() %>%
+    slice_max(Mean_AUC, n = 1) %>%
+    pull(Model)
+  # when there are multiple top ones - which are the exact same 
+  top_model <- top_model[1]
+  
+  top_alpha <- results_prediction_df[[analysis]] %>%
+    as.data.frame() %>%
+    slice_max(Mean_AUC, n = 1) %>%
+    pull(Alpha)
+   # when there are multiple top ones - which are the exact same 
+  top_alpha <- top_alpha[1]
+    
+  plots[[analysis]] <- ggroc(roc_plot[[top_model]][[as.character(top_alpha)]][[analysis]]) +
+    ggtitle(paste("Variables used as input:", analysis)) +
+    theme_minimal()
+}  
+  
+rm(top_alpha, top_model)
+```
+
+```{r}
+sessionInfo()
+```

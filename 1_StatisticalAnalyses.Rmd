@@ -1,0 +1,491 @@
+---
+title: "1_StatisticalAnalyses"
+author: "Floor van der Zalm"
+date: "2026-11-12"
+output: html_document
+---
+
+## Introduction
+
+This script runs the main statistical analyses linking plasma proteins to MACE (major adverse cardiovascular events). Cox regression is performed for every protein in the Explore panel, with a univariable and a multivariable model, and the significant proteins are then checked in independent validation panels (cardiometabolic and CVD2/CVD3), both for proteins that were also measured in Explore (overlap) and for those that were not (disjoint).
+
+**Workflow:**
+
+1. Load the project settings, helper functions, and the preprocessed datasets
+2. Run Cox regression on all Explore proteins (multiple-testing correction on the univariable model) and save the results
+3. Count and list the MACE-associated proteins (FDR < 0.05)
+4. Run Cox regression on the validation panels and save the results
+5. Format the Explore and validation results as tables (Supplementary Tables 3 and 4)
+6. Visualize the results:
+   - Volcano plot of the univariable results (Figure 1A)
+   - Kaplan-Meier curves by protein tercile for the top 4 proteins (Figure 1B)
+   - Hazard ratio comparisons between Explore and the validation panels, plus the sensitivity check on samples measured twice (Figure 1C-D, Supplementary Figure 2)
+   - Forest plot of univariable and multivariable hazard ratios for the top proteins (Figure 3)
+  
+**Input:** `Data/Processed/Data_Analyze.RData`
+**Output:** `Cox_results_explore.RData` and `Cox_results_<panel>.RData` for each validation panel (saved to `Results/StatisticalAnalyses/`), result tables, and figures
+
+### Initial setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "StatisticalAnalyses")
+```
+
+```{r load_settings}
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r import_scripts}
+source(Functions_StatisticalAnalyses_loc)
+``` 
+
+```{r import_packages}
+library(tidyr)
+library(dplyr)
+# plot in grids
+library(cowplot)
+# plot interaction 
+library(UpSetR)
+library(tibble)
+# kaplan Meier 
+library(survminer)
+library(stringr)
+library(forestplot)
+```
+
+### Import preprocessed datasets for analyses
+```{r import, echo=FALSE}
+Data_Analyze <- readRDS(paste0(Preprocessed_data_loc, "/Data_Analyze.RData"))
+proteins_explore <- grep("^OID", colnames(Data_Analyze$Explore), value = TRUE)
+```
+
+### Perform cox regressions in Explore data 
+```{r execute_univariable_analyses_explore}
+Results_cox_regression <- list()
+Results_cox_regression[["Explore"]] <- perform_cox_regression(
+  data = Data_Analyze$Explore, 
+  targets = targets, 
+  measurements = proteins_explore, 
+  models = models, 
+  time_period = time_period, 
+  multiple_test_method = multiple_test_method, 
+  col_multiple_test = "univariable model", 
+  signif_digits = 3
+)
+
+# save results 
+saveRDS(
+  Results_cox_regression[["Explore"]],
+  file = paste0(Results_loc, "StatisticalAnalyses/Cox_results_explore.RData")
+)
+```
+
+```{r extract_the_significant_protein}
+signif_proteins <- Results_cox_regression[["Explore"]] %>% 
+   filter(`P.value.adjusted - univariable model` < 0.05) %>% 
+  separate(measurement, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+    left_join(non.standard.protein.names, by = "OlinkID", suffix = c("", ".corrected")) %>%
+    mutate(
+      UniProt = coalesce(UniProt.corrected, UniProt),
+      Assay   = coalesce(Assay.corrected, Assay)
+    ) %>%
+    dplyr::select(-ends_with(".corrected")) %>% 
+  pull(Assay)
+
+cat("The number of MACE associated proteins =", length(signif_proteins), "\n")
+cat("Which is", round(length(signif_proteins)/dim(Results_cox_regression[["Explore"]])[1]*100, digit = 1) ,"percent of the proteins included in the analyses")
+```
+### Validation target panels 
+```{r execute_statistical_testing_validation}
+datasets <- c("CM_overlap", "CM_disjoint", "CVD23_overlap", "CVD23_disjoint")
+
+for (dataset in datasets){
+  # Measurement used for Cox-regression
+  proteins <- grep("^OID", colnames(Data_Analyze[[dataset]]), value = TRUE)
+  Results_cox_regression[[dataset]] <- perform_cox_regression(
+    data = Data_Analyze[[dataset]], 
+    targets = targets, 
+    measurements = proteins, 
+    models = models_validation, 
+    time_period = time_period, 
+    multiple_test_method = multiple_test_method, 
+    col_multiple_test = "univariable model", 
+    signif_digits = 3
+  )
+  
+  saveRDS(
+    Results_cox_regression[[dataset]],
+    file = paste0(Results_loc, "StatisticalAnalyses/Cox_results_", dataset, ".RData")
+  )
+}
+```
+
+### Main results in table 
+this is table S3 without the organ labels appended 
+```{r table_all_signif_results}
+input <- Results_cox_regression$Explore 
+columns_of_interest <- c(
+  "Assay", 
+  "Hazard.Ratio - univariable model", "lower.CI - univariable model", "higher.CI - univariable model", 
+  "P.value - univariable model", "P.value.adjusted - univariable model",  
+  "Hazard.Ratio - multivariable model", "lower.CI - multivariable model", "higher.CI - multivariable model",     "P.value - multivariable model"
+)
+
+cox_regression_results_signif <- input %>% 
+  separate(measurement, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+  left_join(non.standard.protein.names, by = "OlinkID", suffix = c("", ".corrected")) %>%
+  mutate(
+    UniProt = coalesce(UniProt.corrected, UniProt),
+    Assay   = coalesce(Assay.corrected, Assay)
+  ) %>%
+  dplyr::select(-ends_with(".corrected")) %>% 
+  select(any_of(columns_of_interest)) %>% 
+  filter(`P.value.adjusted - univariable model` < 0.05) %>% 
+  mutate(
+   HR_uni =  paste0(
+     `Hazard.Ratio - univariable model` , 
+     " (", `lower.CI - univariable model`, "-", `higher.CI - univariable model`, ")"),
+   HR_multi =  paste0(`Hazard.Ratio - multivariable model` , " (", `lower.CI - multivariable model`, "-", `higher.CI - multivariable model`, ")"),
+  .keep = "unused") %>% 
+  arrange(`P.value - univariable model`) %>% 
+  relocate(any_of(c("Assay", "HR_uni", "P.value - univariable model", "P.value.adjusted - univariable model", "HR_multi", "P.value - multivariable model"))) %>% 
+  mutate(
+    `P.value - univariable model` = round(`P.value - univariable model`, 3)
+  )
+
+head(cox_regression_results_signif)
+rm()
+``` 
+
+
+# validation results in table 
+```{r format_results_validation_for_making_a_table}
+Results_validation <- list()
+datasets <- c("CM_overlap", "CM_disjoint", "CVD23_overlap", "CVD23_disjoint")
+
+for (dataset in datasets){
+  # wrangle the manner in which the results are written down: ready for notation in tables
+  Results_validation[[dataset]] <- Results_cox_regression[[dataset]] %>% 
+     separate(measurement, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+      left_join(non.standard.protein.names, by = "OlinkID", suffix = c("", ".corrected")) %>%
+      mutate(
+        UniProt = coalesce(UniProt.corrected, UniProt),
+        Assay   = coalesce(Assay.corrected, Assay)
+      ) %>%
+      dplyr::select(-ends_with(".corrected")) %>%
+      {if (grepl("disjoint", dataset)) { filter(., Assay %in% signif_proteins) } else {.}} %>%
+      mutate(
+        HR_uni = paste0( `Hazard.Ratio - univariable model`, 
+           " (", `lower.CI - univariable model`, " - ", `higher.CI - univariable model`, ")"),
+        Panel = dataset
+      ) %>%
+      rename(
+        P.value_uni = `P.value - univariable model`,
+      )
+
+  head(Results_validation[[dataset]])
+}
+
+# explore 
+CVD23_disjoint_val <- Results_validation$CVD23_disjoint %>% 
+  inner_join(
+    cox_regression_results_signif %>% select(Assay, HR_uni, `P.value - univariable model`), 
+    by = c("Assay")
+  ) 
+head(CVD23_disjoint_val)
+
+CM_disjoint_val <- Results_validation$CM_disjoint %>% 
+  inner_join(
+    cox_regression_results_signif %>% select(Assay, HR_uni, `P.value - univariable model`), 
+    by = c("Assay")
+  ) 
+head(CM_disjoint_val)
+
+rm(datasets, dataset)
+```
+
+
+### Visualize results 
+We make several plots with these results 
+
+### Fig 1 - univariable analyses 
+1. Fig 1A Volcano plot of univariable results in Explore dataset
+2. Fig 1B Kaplan meijer curves top 4 proteins in Explore dataset
+3. Fig 1C-D, and Supplementary Fig 2 
+
+# Volcano plot
+```{r plot_results_cox_regression, fig.width=5, fig.height=8}
+# Figure 1A
+plot_variables_vulcano <- c(
+  "P.values" = 'P.value - univariable model', 
+  "Adj.p.values" = 'P.value.adjusted - univariable model', 
+  "HR" = 'Hazard.Ratio - univariable model', 
+  "name" = "measurement"
+)
+plot_volcano(Results_cox_regression$Explore, plot_variables_vulcano, label_max = 10)
+```
+
+# Kaplan Meijer curves 
+```{r tercile_grouped_kaplan_meijer_curves}
+# Figure 1B
+measurements <- c(
+  "OID20600_P01135_TGFA", 
+  "OID31116_Q8WYQ3_CHCHD10", 
+  "OID21043_Q01469_FABP5",
+  "OID21357_P15514_AREG"
+)
+
+input <- Data_Analyze$Explore
+dataKaplanMeier <- data.frame()
+plots_kaplan_meijer <- list()
+
+# Loop through each protein in selectionOlinkID
+for (i in seq_along(measurements)){
+  protein <- measurements[i]
+  
+  quantiles <- c(0.33, 0.66)
+  quantile_values <- quantile(input[[protein]], probs = quantiles)
+  dataQuant <- as.numeric(findInterval(input[[protein]], quantile_values))
+  dataQuant <- dataQuant + 1
+  dataQuant <- as.factor(dataQuant)
+  dataKaplanMeier <- input[ ,c("timeMACE", "eventMACE")]
+  dataKaplanMeier[ ,paste0("Q_", protein)] <- dataQuant
+  dataKaplanMeier[ ,protein] <- input[ ,protein]
+  
+  
+  # Kaplan-Meier curve
+  fit <- survfit(
+    as.formula(paste('Surv(timeMACE, eventMACE) ~', paste("Q_", protein, sep = ""))), 
+    data = dataKaplanMeier
+  )
+  
+  p <- ggsurvplot(
+    fit,
+    conf.int = FALSE,
+    ggtheme = theme_bw(),
+    palette = c("#924BBD", "#2E9FDF", "#60A890"),
+    legend.title = str_split_i(protein, "_", i = 3),
+    legend.labs = c("Tercile 1", "Tercile 2", "Tercile 3"),
+    xlab = "Time (Years)",
+    pval = TRUE, pval.coord = c(0.05, 0.05),
+    main = "Kaplan-Meier survival curve",
+    pval.size = 4, legend = c(0.61, 0.32)
+  )
+
+  # Add the Kaplan-Meier plot to the list
+  plots_kaplan_meijer[[i]] <- p$plot
+}
+
+# Arrange plots in a 2 by 2 grid using cowplot
+final_plot <- plot_grid(plotlist = plots_kaplan_meijer, ncol = 2)
+plot(final_plot)
+```
+ 
+# Validation analyses 
+```{r plot_HR_compared_disjointed}
+# prep dataframe for comparison
+x <- Results_cox_regression$Explore %>% 
+  separate(
+    measurement, 
+    into = c("OlinkID", "UniProt", "Assay"), 
+    remove = FALSE, sep = "_"
+  ) %>%
+  left_join(non.standard.protein.names, 
+            by = "OlinkID", 
+            suffix = c("", ".corrected")) %>%
+  mutate(
+    UniProt = coalesce(UniProt.corrected, UniProt),
+    Assay   = coalesce(Assay.corrected, Assay)
+  ) %>%
+  select(-ends_with(".corrected")) 
+
+
+# prep dataframes and merge 
+CVD23_disjoint_val_plot <- Results_validation$CVD23_disjoint %>%
+  inner_join(x, by = c("Assay")) %>% 
+  separate(`Hazard.Ratio - univariable model.x`, into = 'HR_target', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  separate(`Hazard.Ratio - univariable model.y`, into = 'HR_explore', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  mutate(
+    HR_target = as.numeric(HR_target), 
+    HR_explore = as.numeric(HR_explore), 
+    Color = ifelse(`P.value_uni` < 0.05, "darkred", "red")
+  ) 
+
+CM_disjoint_val_plot <- Results_validation$CM_disjoint %>% 
+  inner_join(x, by = c("Assay")) %>% 
+  separate(`Hazard.Ratio - univariable model.x`, into = 'HR_target', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  separate(`Hazard.Ratio - univariable model.y`, into = 'HR_explore', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  mutate(
+    HR_target = as.numeric(HR_target), 
+    HR_explore = as.numeric(HR_explore), 
+    Color = ifelse(`P.value_uni` < 0.05, "darkred", "red")
+  ) 
+
+# plot 
+p_CVD23_disjoint <- plot_HR(
+  CVD23_disjoint_val_plot, 
+  "HR_explore", "HR_target", 
+  "Hazard Ratio of proteins in Explore Panels", 
+  "Hazard Ratio of proteins in CVD2 and CVD3 panels", 
+  0.3, 10, "Significant proteins in CVD2 and CVD3 panels\nSpearman correlation:", 
+  "n")
+
+p_CM_disjoint  <- plot_HR(
+  CM_disjoint_val_plot, 
+  "HR_explore", "HR_target", 
+  "Hazard Ratio of proteins in Explore panels", 
+  "Hazard Ratio of proteins in Cardiometabolic panel", 
+  0.3, 10, "Significant proteins in cardiometabolic panel\nSpearman correlation:", 
+  "n")
+
+rm(x)
+```
+ 
+### sensitivity check in validation dataset of patient with protein measured twice 
+```{r plot_HR_compared_sensitivity}
+# prep and merge dataframes 
+CVD23_sensitivity_val_plot <- Results_validation$CVD23_overlap %>%
+  inner_join(Results_validation$sensitivity_Explore_CVD23_overlap, by = c("Assay")) %>% 
+  separate(`Hazard.Ratio - univariable model.x`, into = 'HR_target', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  separate(`Hazard.Ratio - univariable model.y`, into = 'HR_explore', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  mutate(
+    HR_target = as.numeric(HR_target), 
+    HR_explore = as.numeric(HR_explore), 
+    Color = 
+      case_when (
+        `P.value.adjusted - univariable model.x` < 0.05 & `P.value.adjusted - univariable model.y` < 0.05 ~ "darkred", 
+        `P.value.adjusted - univariable model.x` > 0.05 & `P.value.adjusted - univariable model.y` < 0.05 ~ "red", 
+        `P.value.adjusted - univariable model.x` < 0.05 & `P.value.adjusted - univariable model.y` > 0.05 ~ "lightblue", 
+        `P.value.adjusted - univariable model.x` > 0.05 & `P.value.adjusted - univariable model.y` > 0.05 ~ "darkgrey"
+        )
+  ) 
+
+CM_sensitivity_val_plot <- Results_validation$CM_overlap %>%
+  inner_join(Results_validation$sensitivity_Explore_CM_overlap, by = c("Assay")) %>% 
+  separate(`Hazard.Ratio - univariable model.x`, into = 'HR_target', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  separate(`Hazard.Ratio - univariable model.y`, into = 'HR_explore', extra = 'drop', remove = FALSE, sep = " ") %>% 
+  mutate(
+    HR_target = as.numeric(HR_target), 
+    HR_explore = as.numeric(HR_explore), 
+    Color = 
+      case_when (
+        `P.value.adjusted - univariable model.x` < 0.05 & `P.value.adjusted - univariable model.y` < 0.05 ~ "darkred", 
+        `P.value.adjusted - univariable model.x` > 0.05 & `P.value.adjusted - univariable model.y` < 0.05 ~ "red", 
+        `P.value.adjusted - univariable model.x` < 0.05 & `P.value.adjusted - univariable model.y` > 0.05 ~ "lightblue", 
+        `P.value.adjusted - univariable model.x` > 0.05 & `P.value.adjusted - univariable model.y` > 0.05 ~ "darkgrey"
+        )
+  ) 
+
+# plot 
+p_CVD23_sensitivity <- plot_HR(CVD23_sensitivity_val_plot, 
+             "HR_explore", 
+             "HR_target", 
+             "Hazard Ratio of proteins in Explore Panels", 
+             "Hazard Ratio of proteins in CVD2 and CVD3 panels", 
+             0.1, 
+             15,
+             "Proteins measured twice; CVD2/CVD3 and Explore panels\nSpearman correlation:", 
+             "n")
+
+p_CM_sensitivity <- plot_HR(CM_sensitivity_val_plot, 
+             "HR_explore", 
+             "HR_target", 
+             "Hazard Ratio of proteins in Explore Panels", 
+             "Hazard Ratio of proetiens in CM panels", 
+             0.1, 
+             15,
+             "Proteins measured twice; Cardiometabolic and Explore panels\nSpearman correlation:", 
+             "n")
+
+rm(CVD23_sensitivity_val_plot, CM_sensitivity_val_plot, p_CM_sensitivity, p_CVD23_sensitivity)
+```
+
+### Plotting a forest plot  
+Plotting a forest plot 
+```{r forest_plots_univariable_and_multivariable}
+# uni & multivariable_results
+proteins_of_interest <- Results_cox_regression[["Explore"]] %>%
+  dplyr::filter(`P.value.adjusted - univariable model` < 0.05) %>%
+  arrange(!!sym(order_by_forest))%>%
+  slice_head(n = n_print_forest) %>%
+  pull(measurement)
+
+input_forest <- preparation_dataset_forestplot(
+  Results_cox_regression[["Explore"]], 
+  proteins_of_interest, 
+  non.standard.protein.names, 
+  models = multivariable_models_print
+)
+
+input_forest <- input_forest %>% 
+   mutate(
+    Model = factor(Model, levels = c("univariable model", "multivariable model"))   # enforce order
+  ) %>%
+  group_by(Model) %>% 
+  arrange(!!sym(order_by_forest))
+
+p <- input_forest |> 
+    group_by(Model) |>
+    forestplot(
+        labeltext = c(
+          Assay, 
+          `P.value - univariable model`, 
+          `P.value - multivariable model`
+          ),
+        clip = c(0.35, 4),
+        xlog = TRUE,
+        xlab = "Hazard ratio",
+        boxsize = 0.5,
+        title = "",
+        new_page = TRUE
+      ) |>
+      fp_set_zebra_style("#EFEFEF") |> 
+      fp_set_style(
+        box = lapply(c("#F32323", "#00B0F0" ), function(x) gpar(fill = x, col = "#555555"))
+      ) |> 
+  fp_add_header(
+    Assay = c("Protein", ""), 
+    `P.value - univariable model` = c("Uni", "P-value"), 
+    `P.value - multivariable model` = c("Multi", "P-value")
+    )
+
+p[["txt_gp"]][["xlab"]][["cex"]]  <- 1
+p[["txt_gp"]][["ticks"]][["cex"]] <- 1
+p[["txt_gp"]][["title"]][["cex"]] <- 1
+p[["txt_gp"]][["legend"]][["cex"]] <- 1 
+p
+
+rm(proteins_of_interest, input_forest)
+```
+
+```{r}
+sessionInfo()
+```
+
+
+# Corrplot 
+```{r correlation_proteins}
+input <- cox_results
+
+measurements <- input %>% 
+  filter(!!sym(filter_col) < filter_below) %>% 
+  pull(measurement)
+  
+cor_matrix <- Data_Analyze[[dataset_corrplot]] %>% 
+  select(measurements) %>% 
+  cor() 
+  
+corrplot(cor_matrix, method = 'shade', pch.col = 'black', tl.col = "black", 
+         order = "hclust", tl.cex = 0.6, cl.ratio = 0.1, 
+         tl.pos='n', cl.pos = "b", cl.cex = 1)
+
+# calculating the percentage > 0.5
+table(abs(cor_matrix[upper.tri(cor_matrix)]) > 0.5)[2]/length(cor_matrix[upper.tri(cor_matrix)])*100
+summary(cor_matrix[upper.tri(cor_matrix)])
+
+rm(cor_matrix, measurements, input)
+```
+

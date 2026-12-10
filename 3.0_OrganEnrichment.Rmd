@@ -1,0 +1,501 @@
+---
+title: "3.0_OrganEnrichment"
+author: "Floor van der Zalm"
+date: "2026-12-08"
+output: html_document
+---
+
+### Introduction
+This script links the MACE-associated proteins from the Cox regression analyses of the previous step to their likely organ of origin. Median tissue expression from GTEx is aggregated to organ level, and `TissueEnrich` classifies each gene as organ-enriched, group-enriched, tissue-enhanced or expressed in all. Fisher's exact test then assesses whether proteins enriched in a given organ are over-represented among the MACE-associated proteins (multivariable model). Finally, Gene Ontology (Biological Process) over-representation analysis (`enrichGO`) is run on the positively associated, organ-enriched proteins, using all tested proteins as background.
+
+**Workflow:**
+
+1. Load the project settings and helper files (`SetupLocations.R`, `TargetsAndRiskfactors.R`, `SettingsAnalysis.R`)
+2. Import the GTEx median TPM data, the tissue-to-organ mapping and the Cox regression results
+3. Harmonise the Olink assay names with the GTEx gene descriptions and aggregate tissue expression to organ level (maximum TPM across the tissues of an organ)
+4. Classify the genes per organ with `teGeneRetrieval()` (fold-change threshold = 4)
+5. Test for organ enrichment among the MACE-associated proteins with Fisher's exact test and visualise the odds ratios in a forest plot (Figure 4B)
+6. Run the GO Biological Process over-representation analysis per organ and plot selected pathways in a cnetplot (basis for Figure 4D)
+7. Compile the supplementary table (univariable-significant results annotated with organ labels) and the organ TPM matrix for proteins without a clear organ enrichment (Supplementary Figure 7)
+
+**Input:** GTEx median TPM file (`GTEx_median_TPM_loc`), tissue-to-organ grouping (`tissue_to_organ_groups_loc`), Cox regression results (`cox_results_loc`)
+**Output:** `TPM_by_organ`, `categorized_organ_expression_wide`, `fisher_results_df`, `results_pathway_enrichment`, `df_temp` (supplementary table), and plots (`p` forest plot, `cnetplot`)
+
+
+### Initial setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "EnrichedOrganAnalysis")
+```
+
+```{r load_settings}
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r library}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(pheatmap)
+library(SummarizedExperiment)
+library(TissueEnrich)
+library(forestplot)
+library(clusterProfiler)
+library(SummarizedExperiment)
+library(TissueEnrich)
+library(tidyverse)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(GO.db)
+```
+
+### Import data 
+```{r import data}
+# import median GTEx TPM data
+data.gtx <- read.delim(file= GTEx_median_TPM_loc, skip=2)
+
+# import the tissue to organ grouping
+tissue_to_organ_groups <- read_xlsx(tissue_to_organ_groups_loc)
+
+# Olink data and MACE analyses results 
+cox_results <- readRDS(file = cox_results_loc)
+```
+### Data_cleaning_ready before merging
+```{r cox results to format useable for the tissue analysis}
+Significant_proteins <- cox_results %>% 
+   filter(`P.value.adjusted - univariable model` < 0.05) %>% 
+  separate(measurement, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+    left_join(non.standard.protein.names, by = "OlinkID", suffix = c("", ".corrected")) %>%
+    mutate(
+      UniProt = coalesce(UniProt.corrected, UniProt),
+      Assay   = coalesce(Assay.corrected, Assay)
+    ) %>%
+    dplyr::select(-ends_with(".corrected")) %>% 
+  pull(Assay)
+
+cox_results_organ_data_prep <- cox_results %>%
+  # make the protein assay names mergable 
+  mutate(Protein = measurement) %>% 
+  separate(measurement, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+  left_join(non.standard.protein.names, by = "OlinkID", suffix = c("", ".corrected")) %>%
+  mutate(
+    UniProt = coalesce(UniProt.corrected, UniProt),
+    Assay   = coalesce(Assay.corrected, Assay)
+  ) %>%
+  dplyr::select(-ends_with(".corrected")) %>% 
+  # include information on MACE cox regression results 
+  mutate( 
+    Uni_significant = `P.value.adjusted - univariable model` < 0.05,
+    Multi_significant = `P.value.adjusted - univariable model` < 0.05 & `P.value - multivariable model` < 0.05
+    ) %>% 
+  # not all results are needed in this steps
+  dplyr::select(measurement, OlinkID, UniProt, Assay, Uni_significant, Multi_significant, ends_with("model"))
+
+rm(cox_results)
+```
+
+### cleaning the gtx dataframe 
+```{r filter and data cleaning}
+# Match Descriptions with olink assay names
+# imperfect but better then noting mappings 
+data.gtx[data.gtx$Description == "DEFA1", "Description"] <- "DEFA1_DEFA1B"
+data.gtx[data.gtx$Description == "MICB", "Description"] <- "MICB_MICA"
+data.gtx[data.gtx$Description == "CKMT1A", "Description"] <- "CKMT1A_CKMT1B"
+data.gtx[data.gtx$Description == "FUT3", "Description"] <- "FUT3_FUT5"
+data.gtx[data.gtx$Description == "IL12A", "Description"] <- "IL12A_IL12B"
+data.gtx[data.gtx$Description == "DEFB4A", "Description"] <- "DEFB4A_DEFB4B"
+data.gtx[data.gtx$Description == "LGALS7", "Description"] <- "LGALS7_LGALS7B"
+data.gtx[data.gtx$Description == "BOLA2", "Description"] <- "BOLA2_BOLA2B"
+data.gtx[data.gtx$Description == "SPACA5", "Description"] <- "SPACA5_SPACA5B"
+
+# just different names
+data.gtx[data.gtx$Description == "CRIPTO", "Description"] <- "TDGF1"
+data.gtx[data.gtx$Description == "RIGI", "Description"] <- "DDX58"
+data.gtx[data.gtx$Description == "ARB2A", "Description"] <- "FAM172A"
+data.gtx[data.gtx$Description == "SKIC2", "Description"] <- "SKIV2L"
+data.gtx[data.gtx$Description == "C1orf116", "Description"] <- "SARG"
+data.gtx[data.gtx$Description == "C1orf56", "Description"] <- "MENT"
+data.gtx[data.gtx$Description == "C6orf58", "Description"] <- "LEG1"
+data.gtx[data.gtx$Description == "NHERF1", "Description"] <- "SLC9A3R1"
+data.gtx[data.gtx$Description == "MYL11", "Description"] <- "MYLPF"
+data.gtx[data.gtx$Description == "GBA1", "Description"] <- "GBA"
+data.gtx[data.gtx$Description == "C17orf49", "Description"] <- "BACC1"
+data.gtx[data.gtx$Description == "DUSP13A", "Description"] <- "DUSP13"
+data.gtx[data.gtx$Description == "NHERF2", "Description"] <- "SLC9A3R2"
+data.gtx[data.gtx$Description == "GPR15LG", "Description"] <-  "GPR15L"
+```
+We were not able to map: 
+- NT-proBNP
+- ICAM4
+- LILRA3
+- PALM2
+- KIR2DL2
+
+```{r filter and data cleaning continued}
+# manualy discoved a couple of duplicated in the description
+# these are removed - picked the ones with mainly or all 0 in the tissue TPM values 
+duplicates_to_remove <- c("ENSG00000292348.1", "ENSG00000292332.1", "ENSG00000292357.2")
+
+data.gtx_filtered <- data.gtx %>% 
+  dplyr::filter(
+    Description %in% cox_results_organ_data_prep$Assay,
+    !Name %in% duplicates_to_remove
+  )
+
+organs <- setdiff(unique(tissue_to_organ_groups$organ), c(NA))
+TPM_by_organ <- data.frame(matrix(data = NA, ncol = length(organs), nrow = dim(data.gtx_filtered)[1]))
+colnames(TPM_by_organ) <- organs
+rownames(TPM_by_organ) <- data.gtx_filtered$Description
+
+# aggregate tissue samples into organs 
+# similar to Oh et al. 2025 i take the maximum value present within the tissues assigned to the organ 
+for (organ_name in organs){
+  tissues <- tissue_to_organ_groups %>% 
+    dplyr::filter(organ == organ_name) %>% 
+    pull(tissue)
+
+  table(is.na(data.gtx_filtered[ ,tissues, drop = FALSE]))
+  if (length(tissues) > 1){
+    # take max value when multiple tissues are considered
+    TPM_by_organ[ ,organ_name] <- apply(data.gtx_filtered[ ,tissues], 1, max, na.rm = TRUE)
+  }
+  else {
+    # take the present value when only one tissue represents an organ
+    TPM_by_organ[ ,organ_name] <- data.gtx_filtered[ ,tissues]
+  }
+}
+```
+
+# Calculate the expression per organ using TissueEnrich 
+It takes a gene expression SummarizedExperiment object as input (rows as genes and columns as tissue) and classifies the genes into different gene groups.
+```{r Tissue Enrich calculations}
+se <- SummarizedExperiment(
+  assays = SimpleList(as.matrix(TPM_by_organ)),
+  rowData = row.names(TPM_by_organ), 
+  colData = colnames(TPM_by_organ)
+)
+
+# using the "custom" imported GTEx v11 dataset 
+categorized_organ_expression <- teGeneRetrieval(
+  expressionData = se, 
+  foldChangeThreshold = 4
+)
+
+# format the list with "enriched" and "enhanced" genes for further analyses
+categorized_organ_expression  <- as.data.frame(assay(categorized_organ_expression))
+categorized_organ_expression$value <- 1
+categorized_organ_expression_wide <- categorized_organ_expression %>% 
+  dplyr::mutate(
+    value = ifelse(categorized_organ_expression$Group %in% c("Tissue-Enriched", "Tissue-Enhanced", "Group-Enriched"), 1, 0)) %>% 
+  pivot_wider(names_from = c("Tissue"), values_from = c(value), values_fill = 0) %>% 
+  dplyr::rename("Assay" = Gene) %>%
+  dplyr::select(!All) 
+ 
+cox_results_organ_data <- categorized_organ_expression_wide %>% 
+  left_join(cox_results_organ_data_prep, by = "Assay")
+  
+#rm(se, categorized_organ_expression_wide, cox_results_organ_data_prep)
+```
+
+### Statistical analyses enriched organs
+```{r}
+# Fisher's exact test - results saved to dataframe
+cox_results_organ_data <- cox_results_organ_data %>% 
+  mutate(
+    Organismal       = as.numeric(rowSums(pick(all_of(organs))) == 0), 
+    Expressed_in_all = as.numeric(Group == "Expressed-In-All")
+  ) 
+
+# include the two extra categories in the loop
+organs_test <- c(organs, "Organismal", "Expressed_in_all")
+
+fisher_list <- list()
+
+for (organ in organs_test) {
+  tab <- table(
+    Organ       = factor(cox_results_organ_data[[organ]], levels = c(0, 1)),
+    Significant = factor(cox_results_organ_data$Multi_significant, levels = c(0, 1))
+  )
+  
+  fisher_multi <- fisher.test(tab)
+  
+  fisher_list[[organ]] <- data.frame(
+    Organ              = organ,
+    Analysis           = "Multivariable",
+    P.value            = fisher_multi$p.value,
+    OR                 = unname(fisher_multi$estimate),
+    Lower.CI           = fisher_multi$conf.int[1],
+    Upper.CI           = fisher_multi$conf.int[2],
+    n_Organ_0_signif_0 = tab[1, 1],
+    n_Organ_0_signif_1 = tab[1, 2],
+    n_Organ_1_signif_0 = tab[2, 1],
+    n_Organ_1_signif_1 = tab[2, 2]
+  )
+}
+
+fisher_results_df <- bind_rows(fisher_list) %>% 
+  mutate(
+    P.value  = round(P.value, 4), 
+    OR       = round(OR, 3), 
+    Lower.CI = round(Lower.CI, 3), 
+    Upper.CI = round(Upper.CI, 3)
+  )
+```
+
+# Get overview genes which were enriched
+```{r}
+# Number of proteins enriched, or enhanced by organ 
+cox_results_organ_data %>% 
+  dplyr::filter(Group %in% c("Group-Enriched", "Tissue-Enhanced", "Tissue-Enriched")) %>% 
+  dplyr::select(all_of(c(organs, "Assay", "Multi_significant"))) %>% 
+  dplyr::filter(Multi_significant == 1) %>%
+  dplyr::select(!Assay) %>% 
+  colSums()
+
+# Names of tissue enriched proteins - the multivariable ones were written out
+# only organs with at least one tissue enriched proteins were included in the scheme
+Enriched <- cox_results_organ_data %>% 
+  dplyr::filter(Group %in% c("Tissue-Enriched")) %>% 
+  dplyr::select(all_of(c(organs, "Assay", "Multi_significant"))) %>% 
+  dplyr::filter(Multi_significant == 1) 
+
+for (organ in organs){
+  print(organ)
+  cat(Enriched %>% filter(!!sym(organ) == 1,  Multi_significant == 1) %>% pull(Assay), sep = ", ", "\n")
+}
+```
+
+# Make a forest plot of tissue enrichment 
+This plot creates the forest plot in Figure 4B
+```{r plot forest plots}
+# Prep results fishers exact test for printing in a forest plot
+P.values_multi <- fisher_results_df %>% filter(Analysis == "Multivariable") %>% pull(P.value)
+
+n_multivariable <-
+  paste(
+    fisher_results_df %>% filter(Analysis == "Multivariable") %>% pull(n_Organ_1_signif_1),  
+    "vs", fisher_results_df %>% filter(Analysis == "Multivariable") %>% pull(n_Organ_1_signif_0)
+  )
+input_forest <- fisher_results_df %>% 
+  dplyr::rename(
+    "mean" = OR, 
+    "lower" = Lower.CI, 
+    "upper" = Upper.CI
+    ) %>% 
+  mutate (
+    "P.value - multivariable" = P.values_multi, 
+    "n - multivariable" = n_multivariable
+    ) %>% 
+  dplyr::select(!P.value) %>% 
+  dplyr::filter(
+    !Organ %in% c(fisher_results_df %>% filter(n_Organ_1_signif_1 < 2) %>% pull(Organ)), 
+    Analysis == "Multivariable"
+  ) %>%
+  arrange(`P.value - multivariable`)
+
+p <- input_forest |> 
+    forestplot(
+        labeltext = c(Organ,  `P.value - multivariable`, `n - multivariable`), 
+        clip = c(0.3, 6),
+        xlog = TRUE,
+        xlab = "Odds ratio",
+        boxsize = 0.5,
+        title = "",
+        new_page = TRUE
+      ) |>
+      fp_set_zebra_style("#EFEFEF") |> 
+      fp_set_style(
+        box = lapply(c( "#00B0F0" ), function(x) gpar(fill = x, col = "#555555"))
+      ) 
+  # |> fp_add_header(
+  #`Organ` = c("Organ", "", ""), 
+  #`P.value - multivariable` = c("Multivariable","selection", "P.value"), 
+  #`n - multivariable` = c("n organ enriched:", "MACE associated", "vs not associated")
+  # )
+
+p[["txt_gp"]][["xlab"]][["cex"]]  <- 1
+p[["txt_gp"]][["ticks"]][["cex"]] <- 1
+p[["txt_gp"]][["title"]][["cex"]] <- 1
+p[["txt_gp"]][["legend"]][["cex"]] <- 1 
+
+p
+```
+
+```{r GSE analyses background selection}
+results_pathway_enrichment <- list()
+background <- cox_results_organ_data %>% pull(UniProt)
+cat("number of background genes ", length(background), "\n")
+  
+# I've also checked the negative enrichment but with the little proteins 
+# none of them are significant 
+for (name_organ in organs){
+   enriched_genes_positive <- cox_results_organ_data %>% 
+    dplyr::filter(
+      !!sym(name_organ) == 1, 
+      Group %in% c("Tissue-Enriched", "Group-Enriched", "Tissue-Enhanced"), 
+      Multi_significant == 1, 
+      `Beta - univariable model` > 0
+      ) %>% 
+    pull(UniProt)
+  cat("number of enriched positive genes ", length(enriched_genes_positive), "\n")
+  
+  hits_mapped_positive <- bitr(
+    enriched_genes_positive,
+    fromType = "UNIPROT",
+    toType   = "ENTREZID",
+    OrgDb    = org.Hs.eg.db
+  )
+  
+  background_mapped <- bitr(
+    background,
+    fromType = "UNIPROT",
+    toType   = "ENTREZID",
+    OrgDb    = org.Hs.eg.db
+  )
+  
+  # GO enrichment — Biological Process
+  results_pathway_enrichment[["BP_positive"]][[name_organ]] <- enrichGO(
+    gene          = hits_mapped_positive$ENTREZID,
+    universe      = background_mapped$ENTREZID,  
+    OrgDb         = org.Hs.eg.db,
+    keyType       = "ENTREZID",
+    ont           = "BP",
+    pAdjustMethod = "BH",
+    pvalueCutoff  = 0.01,
+    qvalueCutoff  = 0.01,
+    readable      = TRUE   # converts Entrez back to gene symbols in output
+  )
+  
+}
+
+enriched_genes_positive <- cox_results_organ_data %>% 
+  dplyr::filter(
+    !Group %in% c("Tissue-Enriched", "Group-Enriched", "Tissue-Enhanced"), 
+    Multi_significant == 1, 
+    `Beta - univariable model` > 0
+    ) %>% 
+  pull(UniProt)
+cat("number of enriched positive genes ", length(enriched_genes_positive), "\n")
+  
+
+hits_mapped_positive <- bitr(
+  enriched_genes_positive,
+  fromType = "UNIPROT",
+  toType   = "ENTREZID",
+  OrgDb    = org.Hs.eg.db
+)
+  
+results_pathway_enrichment[["BP_positive"]][["All"]] <- enrichGO(
+  gene          = hits_mapped_positive$ENTREZID,
+  universe      = background_mapped$ENTREZID,  
+  OrgDb         = org.Hs.eg.db,
+  keyType       = "ENTREZID",
+  ont           = "BP",
+  pAdjustMethod = "BH",
+  pvalueCutoff  = 0.01,
+  qvalueCutoff  = 0.01,
+  readable      = TRUE   # converts Entrez back to gene symbols in output
+)
+```
+
+### Plot cnetplots for the selected pathways 
+In this script I create be base figure for figure 4D 
+I select a subset of relatibly representative proteins: printing all would make 
+for a unreadable and messy plot. I also remove some protein names in inkscape to improve readability.
+```{r}
+list_cnet_plot <- results_pathway_enrichment[["BP_positive"]][["All"]]
+list_cnet_plot@result <- rbind(
+  results_pathway_enrichment[["BP_positive"]][["All"]]@result[c("GO:0016070", "GO:0007005"), ] %>% mutate(organ = "All"), 
+  results_pathway_enrichment[["BP_positive"]][["Liver"]]@result[c("GO:0030595", "GO:0019730"), ]  %>% mutate(organ = "Liver"), 
+  results_pathway_enrichment[["BP_positive"]][["Immune"]]@result[c("GO:0006954", "GO:0009617"), ] %>% mutate(organ = "Immune"), 
+  results_pathway_enrichment[["BP_positive"]][["Female"]]@result[c("GO:0008544"), ] %>% mutate(organ = "Female")
+)
+
+cnetplot(
+  list_cnet_plot, node_label = "all", showCategory = 12
+)
+```
+
+### Gather results in data format 
+Make the supplementary table that append the uni-signif explore results 
+```{r}
+df_temp <- cox_results %>% 
+  dplyr::filter(`P.value.adjusted - univariable model` < 0.05) %>% 
+  arrange(`P.value - univariable model`) %>% 
+  mutate(
+    HR_uni = paste0(
+    `Hazard.Ratio - univariable model`, " (", 
+    `lower.CI - univariable model`, "-", 
+    `higher.CI - univariable model`, ")"
+    ), 
+    HR_multi = paste0(
+    `Hazard.Ratio - multivariable model`, " (", 
+    `lower.CI - multivariable model`, "-", 
+    `higher.CI - multivariable model`, ")"
+    ), 
+  ) %>% 
+  dplyr::select(
+    measurement, HR_uni, `P.value - univariable model`, `P.value.adjusted - univariable model`, 
+    HR_multi, `P.value - multivariable model`
+  ) 
+
+# list organs 
+cox_results_organ_data$organ_label <- ""
+for (organ in organs) {
+  cox_results_organ_data$organ_label <- ifelse(
+    cox_results_organ_data[[organ]] == 1,
+    ifelse(
+      cox_results_organ_data$organ_label == "",
+      organ,
+      paste(cox_results_organ_data$organ_label, organ, sep = ", ")
+    ),
+    cox_results_organ_data$organ_label
+  )
+}
+
+# merge 
+df_temp <- df_temp %>% 
+  left_join(
+    cox_results_organ_data %>% dplyr::select(organ_label, Group, measurement),
+    by = "measurement")
+```
+
+# nTMP heatmap
+These dataframes are used in morpheus to visualize 
+And work up to Supplementary figure 7
+```{r}
+proteins_with_putative_origin <- cox_results_organ_data %>% 
+  filter(
+    Multi_significant == 0, 
+    Group %in% c("Group-Enriched", "Tissue-Enhanced", "Tissue-Enriched")
+  ) %>%
+  pull(Assay)
+
+organ_order <- c("Adipose", "Intestine", "Skin", "Female", "Heart", 
+                 "Pancreas", "Esophagus", "Kidney", "Male", "Bladder", 
+                 "Stomach", "Artery", "Immune", "Liver", "Adrenal", 
+                 "Brain", "Salivary",  "Lung", "Muscle", "Pituitary")
+TPM_by_organ[proteins_with_putative_origin, organ_order]
+
+proteins_without_putative_origin <- cox_results_organ_data %>% 
+  filter(
+    Multi_significant == 0, 
+    !Group %in% c("Group-Enriched", "Tissue-Enhanced", "Tissue-Enriched")
+  ) %>%
+  pull(Assay)
+
+organ_order <- c("Adipose", "Intestine", "Skin", "Female", "Heart", 
+                 "Pancreas", "Esophagus", "Kidney", "Male", "Bladder", 
+                 "Stomach", "Artery", "Immune", "Liver", "Adrenal", 
+                 "Brain", "Salivary",  "Lung", "Muscle", "Pituitary")
+TPM_by_organ[proteins_without_putative_origin, organ_order]
+```
+### wrap up 
+```{r}
+sessionInfo()
+```
+

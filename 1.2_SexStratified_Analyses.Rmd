@@ -1,0 +1,188 @@
+---
+title: "1.2_SexStratified_Analyses"
+author: "Floor van der Zalm"
+date: "2026-12-08"
+output: html_document
+---
+
+## Introduction
+
+This script examines whether the associations between the proteins and the outcome differ between women and men. Two complementary approaches are used: (1) **sex-stratified Cox regression**, where the univariable models are run separately in females and males, and (2) **Cox regression with a sex-interaction term**, which formally tests whether the effect of each protein differs by sex.
+
+**Workflow:**
+
+1. Load the project settings, helper functions, and the processed exploration dataset
+2. Run the univariable Cox regression separately for each sex and multiple-testing-correct the p-values
+3. Run the Cox regression with a protein × sex interaction term for all proteins from the main analysis
+4. Visualize the stratified results as volcano plots (Supplementary Figure 4A-B)
+5. Create a forest plot of the top 10 proteins (ranked by interaction p-value), showing the hazard ratios for females, males, and the combined analysis (Supplementary Figure 4C)
+
+**Input:** `Data/Processed/Data_Analyze.RData`, `Results/StatisticalAnalyses/Cox_results_explore.RData`
+**Output:** stratified and interaction Cox results (`Results_stratified_analyses`, `cox_results_interaction`), volcano plots, and a forest plot
+
+### Initial setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "StatisticalAnalyses")
+```
+
+```{r load_settings}
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r import_scripts}
+source(Functions_StatisticalAnalyses_loc)
+source(Functions_InteractionAnalyses_loc)
+``` 
+
+### Import packages 
+```{r}
+library(survival)
+library(ggplot2)
+library(forestplot)
+```
+
+### Import Data
+```{r import_data}
+Data_Analyze <- readRDS(paste0(Data_loc, "/Processed/Data_Analyze.RData"))
+cox_results <- readRDS(file=paste0(Results_loc,"StatisticalAnalyses/Cox_results_explore.RData"))
+```
+
+### Perform sex-stratified statistical analyses 
+# general setup variables for the analyses
+```{r setup_stratified_analyses} 
+stratified_variable <- "Sex"
+stratified_variable_labels <- c("Female", "Male")
+proteins <- grep("^OID", colnames(Data_Analyze$Explore), value = TRUE)
+models_stratified <- list(`univariable model` = NULL )
+Results_stratified_analyses <- list()
+```
+
+# Perform sex-stratified analyses
+```{r sex_stratified_statistical_analyses}
+for (label in stratified_variable_labels){
+  Results_stratified_analyses[[label]]  <- perform_cox_regression(
+    data = Data_Analyze$Explore %>% 
+      filter(!!sym(stratified_variable) == label), 
+    targets = targets, 
+    measurements = proteins, 
+    models = models_stratified, 
+    time_period = time_period, 
+    multiple_test_method = multiple_test_method, 
+    col_multiple_test = "univariable model", 
+    signif_digits = 3
+  )
+  
+  print(label)
+  print(table(Results_stratified_analyses[[label]][ , 'P.value.adjusted - univariable model'] < 0.05))
+}
+```
+### Perform sex-interaction analyses 
+```{r interaction_Study}
+interaction_term <- "Sex"
+additional_variables_interaction_analysis <- NULL
+proteins_interaction_analysis <- cox_results %>% pull(measurement)
+
+cox_results_interaction <- perform_cox_regression_interaction(
+  data = Data_Analyze[["Explore"]], 
+  targets = targets, 
+  measurements = proteins_interaction_analysis, 
+  interaction_term = interaction_term, 
+  additional_variables = additional_variables_interaction_analysis,
+  time_period = time_period, 
+  multiple_test_method = multiple_test_method, 
+  col_multiple_test = "univariable model", 
+  signif_digits = 3
+)
+```
+
+
+### Visualize the results - in volcano plots 
+- this creates Supplementary figure 4 A - B
+```{r}
+plots <- list()
+plot_variables_vulcano <- c("P.values" = 'P.value - univariable model', 
+                            "Adj.p.values" = 'P.value.adjusted - univariable model', 
+                            "HR" = 'Hazard.Ratio - univariable model', 
+                            "name" = "measurement")
+
+for (label in stratified_variable_labels){
+  plots$label <- plot_volcano(Results_stratified_analyses[[label]], 
+                              plot_variables_vulcano, 
+                              label_max = 7, 
+                              title = paste(stratified_variable, "stratified:", label))
+  print(plots$label)
+}
+  
+rm(stratified_variable, stratified_variable_labels, models_stratified, cox_results_stratified, plots, label)
+```
+# Forest plot of the interaction and stratified analyses 
+Here we plot the forestplot used in supplementary figure 4C
+```{r forest_plot_sex_interaction}
+# use HR from sex stratified analysis 
+input_forest_base <- cox_results_interaction %>% 
+  #filter(P.value.p < 0.05) %>% 
+  arrange(P.value.i) %>% 
+  head(10) %>% 
+  select(measurement, P.value.i, `P.value.adjusted - univariable model interaction`) 
+input_forest_female <- input_forest_base %>% 
+  inner_join(Results_stratified_analyses$Female, by = "measurement")
+
+input_forest_male <- input_forest_base %>% 
+  inner_join(Results_stratified_analyses$Male, by = "measurement")
+
+input_forest_combined <- input_forest_base %>% 
+  inner_join(
+    cox_results %>% select(any_of(colnames(Results_stratified_analyses$Male))), 
+    by = "measurement"
+  )
+
+input_forest <- rbind(input_forest_female %>% mutate(Sex = "female"), 
+                      input_forest_male %>% mutate(Sex = "male"), 
+                      input_forest_combined %>% mutate(Sex = "combined")) %>%
+  rename(mean = "Hazard.Ratio - univariable model", 
+         lower = "lower.CI - univariable model", 
+         upper = "higher.CI - univariable model") %>% 
+  separate(measurement, into = c("OlinkID", "UniProt", "Assay"), remove = FALSE, sep = "_") %>%
+  left_join(non.standard.protein.names, by = "OlinkID", suffix = c("", ".corrected")) %>%
+  mutate(
+    UniProt = coalesce(UniProt.corrected, UniProt),
+    Assay   = coalesce(Assay.corrected, Assay)
+  ) %>%
+  dplyr::select(-ends_with(".corrected"))
+
+  
+p <- input_forest |> 
+    group_by(Sex) |>
+    forestplot(
+        labeltext = c(Assay, P.value.i, `P.value.adjusted - univariable model interaction`), 
+        clip = c(0.3, 15),
+        xlog= TRUE,
+        xlab = "Hazard ratio",
+        boxsize = 0.2,
+        title = "",
+        new_page = TRUE
+      )|>
+      fp_set_zebra_style("#EFEFEF") |> 
+      fp_set_style(box = lapply(c("pink", "lightblue", "darkgrey"), function(x) gpar(fill = x, col = "#555555"))) |> 
+  fp_add_header(
+    Assay = c("Protein", ""), 
+    `P.value.i` = c("P-value", "inter term"), 
+    `P.value.adjusted - univariable model interaction` = c("Adj. P-value", "interterm")
+    )
+
+p[["txt_gp"]][["xlab"]][["cex"]]  <- 1
+p[["txt_gp"]][["ticks"]][["cex"]] <- 1
+p[["txt_gp"]][["title"]][["cex"]] <- 1
+p[["txt_gp"]][["legend"]][["cex"]] <- 1 
+p
+
+rm(input_forest, input_forest_base, input_forest_female, input_forest_male)
+```
+
+```{r}
+sessionInfo()
+```

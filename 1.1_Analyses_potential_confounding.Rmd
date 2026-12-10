@@ -1,0 +1,343 @@
+---
+title: "1.1_Analyses_potential_confounding"
+author: "Floor van der Zalm"
+date: "2026-12-08"
+output: html_document
+---
+
+## Introduction
+
+This script investigates whether the proteins associated with the outcome (MACE) in the Cox regression analyses may be confounded by established risk factors. It does this in two steps: (1) testing which risk factors are associated with the outcome-associated proteins, and (2) examining how much the Cox effect sizes (beta / hazard ratio) and p-values shift when the individual risk factors are added to the model.
+
+**Workflow:**
+
+1. Load the project settings, helper functions, the Cox regression results, and the processed exploration dataset
+2. Select proteins significantly associated with the outcome (FDR < 0.05, univariable model)
+3. Run univariable linear regressions (protein ~ risk factor) for each protein-risk factor pair, with BH correction per risk factor
+4. Summarize the number of proteins associated with each risk factor and plot them as a heatmap (Figure 2A)
+5. Plot heatmaps of p-values and hazard ratios across the Cox models adjusted for each risk factor (Figure 2B, Supplementary Figure 3)
+6. Quantify the relative shift in beta per risk factor and show it as density plots (Figure 2C)
+7. Show the overlap of risk factors causing a >5% or >10% effect-size shift as UpSet plots (Figure 2D)
+
+**Input:** `Results/StatisticalAnalyses/Cox_results_explore.RData`, `Data/Processed/Data_Analyze.RData`
+**Output:** risk factor association results (`Results_univariable_regression`), heatmaps, density plots, and UpSet plots
+
+### Initial setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+rm(list = ls())
+options(current_module = "StatisticalAnalyses")
+```
+
+```{r load_settings}
+source("SetupDocuments/SetupLocations.R")
+source("SetupDocuments/TargetsAndRiskfactors.R")
+source("SetupDocuments/SettingsAnalysis.R")
+```
+
+```{r import_scripts}
+source(Functions_StatisticalAnalyses_loc)
+``` 
+
+### import packages
+```{r import_packages}
+library(tidyr)
+library(dplyr)
+# heatmap 
+library(RColorBrewer)
+library(pheatmap)
+library(ggplot2)
+# plot in grids
+library(cowplot)
+# plot interaction 
+library(UpSetR)
+library(tibble)
+```
+
+### import statistical results explore analyses 
+```{r import_data}
+cox_results <- readRDS(file=paste0(Results_loc,"StatisticalAnalyses/Cox_results_explore.RData"))
+Preprocessed_data <- readRDS(paste0(Data_loc, "/Processed/Data_Analyze.RData"))
+```
+
+### Statistical analyses - MACE associated proteins and associations to riskfactors 
+# get names of significant proteins and wrangle data used for these analyses
+```{r}
+Significant_proteins <- cox_results %>% 
+  filter(`P.value.adjusted - univariable model` < 0.05) %>% 
+  pull(measurement)
+
+data_temp <- Preprocessed_data$Explore %>% 
+  select(any_of(c(riskfactors_in_analysis, Significant_proteins))) %>% 
+  na.omit() # this is just done as a check there are no missing values after preprocessing and imputation
+print(dim(data_temp))
+
+proteins <- grep("^OID", colnames(data_temp), value = T)
+```
+
+# We perform univariable statistical testing for all these proteins  
+```{r}
+Results_univariable_regression <- list()   # where the results are stored
+
+# we store pvalues, estimates and adjusted.pvalues in a separate dataframe each time - there are prepped here 
+Results_univariable_regression[["pvals"]] <- data.frame(
+  matrix(
+    ncol = length(riskfactors_in_analysis), 
+    nrow = length(proteins)
+  ))
+colnames(Results_univariable_regression[["pvals"]]) <- riskfactors_in_analysis 
+rownames(Results_univariable_regression[["pvals"]]) <- proteins
+
+Results_univariable_regression[["estimate"]] <- Results_univariable_regression[["pvals"]]
+Results_univariable_regression[["pvals.adjusted"]] <- Results_univariable_regression[["pvals"]]
+
+for (protein in proteins){
+  for (riskfactor in riskfactors_in_analysis){
+    formula_full_model <- paste0("`", protein,"`", " ~ ", riskfactor)
+    # construct the full model with all terms
+    full_model <- lm(formula = formula_full_model, data = Preprocessed_data$Explore)
+    p.value <- summary(full_model)$coef[2, 4]
+    estimate <- summary(full_model)$coef[2, 1]
+    
+    Results_univariable_regression[["pvals"]][protein, riskfactor] <- p.value
+    Results_univariable_regression[["estimate"]][protein, riskfactor] <- estimate
+  }
+}
+
+for (riskfactor in riskfactors_in_analysis){
+  Results_univariable_regression[["pvals.adjusted"]][ ,riskfactor] <- 
+    p.adjust(Results_univariable_regression[["pvals"]][ ,riskfactor], method = "BH")
+}
+```
+
+```{r number_of_risk_factor_associated_proteins}
+results_bin <- Results_univariable_regression[["pvals.adjusted"]] %>%
+  mutate(across(where(is.numeric), ~ ifelse(.x > 0.05, 1, .x)))
+
+n_retained_and_signif <- Results_univariable_regression[["pvals.adjusted"]] %>%
+  summarise(across(where(is.numeric), ~ sum(.x < 0.05, na.rm = TRUE))) %>%
+  t() %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("riskfactor") %>%
+  rename(n_retained = V1) %>%
+  arrange(desc(n_retained))
+cat("The number protein of significantly associated (FDR < 0.05) with each riskfactor")
+n_retained_and_signif
+```
+
+
+# Plot heatmap 
+- Figure 2A
+```{r}
+mat <- as.matrix(results_bin)
+hc <- hclust(dist(mat, method = "binary")) #, method = "ward.D2")
+protein_order <- rownames(mat)[hc$order]
+
+results_heatmap <- Results_univariable_regression[["pvals"]][protein_order, n_retained_and_signif$riskfactor] %>%
+  mutate(across(where(is.numeric), ~ ifelse(p.adjust(.x, method = "BH") > 0.05, NA, .x))) %>%
+  as.matrix() %>%
+  t() %>%
+  { -log10(.) }
+
+print(n_retained_and_signif)
+n_retrained_and_signif[ ,"riskfactor"] <- c(
+  "Age", "eGFR", "Haemoglobin", "Diabetes", 
+  "Total cholesterol", "HDL", "Sex", "History of CAD", 
+  "Smoker Status", "Hypertension", "PAOD")
+
+heatmap_pvals <- pheatmap(
+  mat = results_heatmap, 
+  color = rev(colorRampPalette(rev(brewer.pal(n = 7, name = "Greys")))(100)[0:70]),
+  legend = T,
+  na_col = "grey98",  
+  show_colnames = FALSE,
+  show_rownames = TRUE, 
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  treeheight_col = 0)
+```
+
+### Heatmaps of change in effect sizes and p-values 
+# Figure 2B and Supplementary figure 3
+```{r heat_maps_cox_regression}
+# uses the cox_regression results as input
+Heatmaps_cox_regression <- list() # my favorite way to store results - a list
+
+for (heatmap in names(heatmap_setting)){
+  data_temp <- prep_data_for_heatmap(
+    cox_results, 
+    non.standard.protein.names, 
+    heatmap_setting[[heatmap]]$color_by, 
+    heatmap_setting[[heatmap]]$columns, 
+    heatmap_setting[[heatmap]]$n_top, 
+    heatmap_setting[[heatmap]]$order_top_col, 
+    heatmap_setting[[heatmap]]$signif_col, 
+    heatmap_setting[[heatmap]]$signif_val)
+  
+  if (heatmap_setting[[heatmap]]$p_val_asterix == TRUE){
+    # obtain dataframe with pvalue and correct columns only
+    data_temp_adjust_p <- prep_data_for_heatmap(
+      cox_results, non.standard.protein.names, 
+      "P.value", 
+      heatmap_setting[[heatmap]]$columns, 
+      NA,
+      "P.value - univariable model", 
+      heatmap_setting[[heatmap]]$signif_col, 
+      1)
+    
+    # apply multiple testing corrections for each column 
+    data_temp_adjust_p <- as.data.frame(
+        lapply(
+          data_temp_adjust_p, 
+          p.adjust, 
+          method = multiple_test_method), 
+        rownames(data_temp_adjust_p)
+      )
+    
+    # select only proteins from the printed dataframe 
+    data_temp_adjust_p <- data_temp_adjust_p[rownames(data_temp), ]
+    # make matrix of asterisks based on adjusted p.values 
+    asterisk_matrix <- asterisk_p_values(data_temp_adjust_p)
+    
+  } else {
+    asterisk_matrix <- F
+  }
+  
+  if (heatmap_setting[[heatmap]]$color_by == "P.value") {  
+    breaks <- seq(0, max(-log10(data_temp)), length.out = 101)
+    Heatmaps_cox_regression[[heatmap]] <- pheatmap(-log10(data_temp), 
+                                                   annotation_names_row = FALSE, 
+                                                   show_rownames = heatmap_setting[[heatmap]]$print_rownames, 
+                                                   cluster_rows = FALSE, 
+                                                   cluster_cols = FALSE,
+                                                   display_numbers = asterisk_matrix,
+                                                   cutree_rows = NA, 
+                                                   legend = TRUE, 
+                                                   annotation_legend = TRUE, 
+                                                   breaks = breaks, 
+                                                   angle_col = "45", 
+                                                   fontsize = 9)
+  }
+  
+  if (heatmap_setting[[heatmap]]$color_by == "Hazard.Ratio") {  
+    mat_colors <- colorRampPalette(c("navy", "white", "red"))(100)
+    breaks <- c(seq(0, 1, length.out = 51), seq(1.01, max(data_temp)+0.5, length.out = 50))
+    Heatmaps_cox_regression[[heatmap]] <- pheatmap(data_temp, 
+                                                   annotation_names_row = FALSE, 
+                                                   show_rownames = heatmap_setting[[heatmap]]$print_rownames, 
+                                                   cluster_rows = FALSE, 
+                                                   cluster_cols = FALSE,
+                                                   display_numbers = asterisk_matrix,
+                                                   cutree_rows = NA, 
+                                                   legend = TRUE, 
+                                                   annotation_legend = TRUE, 
+                                                   breaks = breaks, 
+                                                   angle_col = "45", 
+                                                   color = mat_colors, 
+                                                   fontsize = 9)
+  }
+}
+
+rm(x, data_temp, data_temp_adjust_p)
+```
+# numbers in figure legend Supplementary figure 3
+```{r}
+numbers_fig_legend <- cox_results %>%
+  mutate(across(contains("P.value "), ~ p.adjust(.x, method = multiple_test_method)))%>%
+  filter(!!sym(filter_col) < filter_below) %>%
+  select(contains("P.value ")) %>%
+  summarise(across(everything(), ~ sum(.x < 0.05))) 
+numbers_fig_legend
+```
+
+# Density plots depicting changes in effect size 
+# Figure 2C
+```{r beta_shift_density_plot}
+input <- cox_results %>% 
+  filter(!!sym(filter_col) < filter_below)
+Density_plots <- list()
+
+data_shift <- as.data.frame(matrix(nrow = dim(input)[1], ncol = length(beta_shift_riskfactors)))
+colnames(data_shift) <- beta_shift_riskfactors
+
+i <- 1
+for (factor in beta_shift_riskfactors) {
+ data_shift[factor] <- (input[[paste("Beta -", factor)]] - input[[col_compare_shift]])*100/input[[col_compare_shift]]
+
+ Density_plots[[factor]] <- ggplot(data_shift, aes(x = !!sym(factor))) + 
+    geom_density(color = "black", fill = "darkgray") + 
+    xlim(-40, 32) + 
+   
+    ylim(0, ylim_values[i])+ 
+    geom_vline(xintercept = 10, color = "red", linetype="dashed") + 
+    geom_vline(xintercept = -10, color = "red", linetype="dashed") +
+    labs(title = factor, x = NULL, y = NULL) +   # communal axes, remove individual labels
+    theme(legend.position = "none", 
+          theme_minimal(base_size = 11), 
+          axis.text.x = element_text(size = 9),   
+          axis.text.y = element_text(size = 9), 
+          plot.title = element_text(vjust = -1, size = 10))
+  
+ i <- i+1
+}
+
+combined <- plot_grid(
+  plotlist = Density_plots,
+  nrow = 2,              # adjust number of columns
+  align = "hv"           # align horizontally and vertically
+)
+
+final <- ggdraw() +
+  draw_plot(combined, 0.03, 0.03, 0.97, 0.97) +
+  draw_label("Δ Beta (%)", x = 0.5, y = 0.01, vjust = 0.05, size = 14) +  # X-axis
+  draw_label("Density", x = 0.02, y = 0.5, angle = 90, size = 14)           # Y-axis
+final
+```
+
+# Interaction plots with effect size shifts at 5 and 10 %
+# Figure 2D
+```{r}
+# interaction plot 5% shift 
+data_shift_threshold <- as.data.frame((abs(data_shift) > 5) * 1)
+colnames(data_shift_threshold) <- make.names(colnames(data_shift_threshold))
+
+UpSetR::upset(
+  data_shift_threshold,
+  nsets = ncol(data_shift_threshold),
+  order.by = "freq", 
+  nintersects = 10, 
+  text.scale = 1.4,
+  line.size = 0.3,
+  mb.ratio = c(0.3, 0.7),
+  mainbar.y.label = "# intersect"
+)
+
+# interaction plot 10% shift 
+data_shift_threshold <- as.data.frame((abs(data_shift) > 10) * 1)
+colnames(data_shift_threshold) <- make.names(colnames(data_shift_threshold))
+
+UpSetR::upset(
+  data_shift_threshold,
+  nsets = ncol(data_shift_threshold),
+  order.by = "freq", 
+  nintersects = 10, 
+  text.scale = 1.4,
+  line.size = 0.3,
+  mb.ratio = c(0.3, 0.7),
+  mainbar.y.label = "# intersect"
+)
+
+rm(data_shift, data_shift_threshold, Density_plots, input, combined, final)
+```
+
+
+```{r SPRR3_check}
+summary(coxph(Surv(timeMACE, eventMACE) ~ OID31131_Q9UBC9_SPRR3, data = Preprocessed_data$Explore))
+summary(coxph(Surv(timeMACE, eventMACE) ~ OID31131_Q9UBC9_SPRR3 + Sex, data = Preprocessed_data$Explore))
+```
+
+
+# Report sessionInfo
+```{r}
+sessionInfo()
+```
